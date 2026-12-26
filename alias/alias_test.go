@@ -5,11 +5,9 @@ import (
 	"slices"
 	"testing"
 
-	gloo "github.com/gloo-foo/framework"
 	"github.com/gloo-foo/testable"
 	"github.com/spf13/afero"
 
-	command "github.com/gloo-foo/cmd-tee"
 	tee "github.com/gloo-foo/cmd-tee/alias"
 )
 
@@ -22,7 +20,7 @@ import (
 // writes the named file — the constructor re-export is correctly wired.
 func TestAlias_TeePassesThroughAndWrites(t *testing.T) {
 	fs := afero.NewMemMapFs()
-	lines, err := testable.TestLines(tee.Tee(gloo.File("out.txt"), command.TeeFs{Fs: fs}), "a\nb\n")
+	lines, err := testable.TestLines(tee.Tee(tee.File("out.txt"), tee.Fs{Fs: fs}), "a\nb\n")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +39,7 @@ func TestAlias_AppendAppends(t *testing.T) {
 	if err := afero.WriteFile(fs, "out.txt", []byte("first\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := testable.TestLines(tee.Tee(gloo.File("out.txt"), command.TeeFs{Fs: fs}, tee.Append), "second\n"); err != nil {
+	if _, err := testable.TestLines(tee.Tee(tee.File("out.txt"), tee.Fs{Fs: fs}, tee.Append), "second\n"); err != nil {
 		t.Fatal(err)
 	}
 	if got := mustRead(t, fs, "out.txt"); !bytes.Equal(got, []byte("first\nsecond\n")) {
@@ -56,11 +54,22 @@ func TestAlias_TruncateOverwrites(t *testing.T) {
 	if err := afero.WriteFile(fs, "out.txt", []byte("stale\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := testable.TestLines(tee.Tee(gloo.File("out.txt"), command.TeeFs{Fs: fs}, tee.Truncate), "fresh\n"); err != nil {
+	if _, err := testable.TestLines(tee.Tee(tee.File("out.txt"), tee.Fs{Fs: fs}, tee.Truncate), "fresh\n"); err != nil {
 		t.Fatal(err)
 	}
 	if got := mustRead(t, fs, "out.txt"); !bytes.Equal(got, []byte("fresh\n")) {
 		t.Fatalf("truncate: got %q, want %q", got, "fresh\n")
+	}
+}
+
+// TestAlias_ToAddsAWriter proves tee.To re-exports the writer option.
+func TestAlias_ToAddsAWriter(t *testing.T) {
+	var out bytes.Buffer
+	if _, err := testable.TestLines(tee.Tee(tee.To(&out)), "a\n"); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != "a\n" {
+		t.Fatalf("writer: got %q, want %q", out.String(), "a\n")
 	}
 }
 

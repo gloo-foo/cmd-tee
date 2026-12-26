@@ -1,22 +1,34 @@
-// Package alias provides unprefixed names for the tee command surface.
+// Package alias provides unprefixed names for the tee command and its options.
 //
 //	import tee "github.com/gloo-foo/cmd-tee/alias"
-//	tee.Tee(gloo.File("out.txt"), tee.Append)
+//	tee.Tee(tee.File("out.txt"), tee.Append)
 package alias
 
 import (
+	"io"
+
 	gloo "github.com/gloo-foo/framework"
 
 	command "github.com/gloo-foo/cmd-tee"
 )
 
-// Tee re-exports the constructor.
-func Tee(opts ...any) gloo.Command[[]byte, []byte] {
-	return command.Tee(opts...)
-}
+// Option is one setting of [Tee].
+type Option = command.Option
 
-// Append is the -a flag: append to named files instead of truncating.
+// Tee copies its input to files; see the command package for the option set.
+func Tee(options ...Option) gloo.Command[[]byte, []byte] { return command.Tee(options...) }
+
+// File is the path of a file that gets a copy.
+type File = command.TeeFile
+
+// To adds a writer that gets a copy.
+func To(w io.Writer) Option { return command.TeeTo(w) }
+
+// Fs is the filesystem of the files.
+type Fs = command.TeeFs
+
+// Append keeps the text of each file and writes after it (-a flag).
 const Append = command.TeeAppend
 
-// Truncate is the default: truncate named files before writing.
+// Truncate replaces the text of each file (default).
 const Truncate = command.TeeTruncate

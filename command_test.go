@@ -1,196 +1,272 @@
 package command_test
 
 import (
-	"bytes"
+	"context"
 	"errors"
-	"os"
+	"io/fs"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	gloo "github.com/gloo-foo/framework"
-	"github.com/gloo-foo/testable"
-	errs "github.com/gomatic/go-error"
+	"github.com/gloo-foo/framework/patterns"
 	"github.com/spf13/afero"
 
 	command "github.com/gloo-foo/cmd-tee"
 )
 
-// readFile returns the bytes written to name on fs, failing the test on error.
-func readFile(t *testing.T, fs afero.Fs, name string) []byte {
+// run returns the lines and the errors of a command with the given input.
+func run(t *testing.T, cmd gloo.Command[[]byte, []byte], in gloo.Stream[[]byte]) ([]string, []error) {
 	t.Helper()
-	data, err := afero.ReadFile(fs, name)
-	if err != nil {
-		t.Fatalf("read %q: %v", name, err)
+	var lines []string
+	var errs []error
+	for item := range cmd.Execute(t.Context(), in).Chan() {
+		if item.Error != nil {
+			errs = append(errs, item.Error)
+			continue
+		}
+		lines = append(lines, string(item.Value))
 	}
-	return data
+	return lines, errs
 }
 
-// TestTee_Passthrough proves tee forwards input to its output stream unchanged.
-func TestTee_Passthrough(t *testing.T) {
-	lines, err := testable.TestLines(command.Tee(), "hello\nworld\n")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+// input is a stream of 2 lines.
+func input() gloo.Stream[[]byte] { return gloo.StreamOf([]byte("a"), []byte("b")) }
+
+// diskFs is a filesystem in memory. It fails for the names that it holds.
+type diskFs struct {
+	afero.Fs
+	open, write, closing map[string]error
+	closed               *[]string
+}
+
+// diskFile is a file of a diskFs.
+type diskFile struct {
+	afero.File
+	disk diskFs
+}
+
+func (d diskFs) OpenFile(name string, flag int, mode fs.FileMode) (afero.File, error) {
+	if err := d.open[name]; err != nil {
+		return nil, err
 	}
-	if !slices.Equal(lines, []string{"hello", "world"}) {
-		t.Errorf("got %q, want [hello world]", lines)
+	file, err := d.Fs.OpenFile(name, flag, mode)
+	return diskFile{File: file, disk: d}, err
+}
+
+func (f diskFile) Write(text []byte) (int, error) {
+	if err := f.disk.write[f.Name()]; err != nil {
+		return 0, err
+	}
+	return f.File.Write(text)
+}
+
+func (f diskFile) Close() error {
+	*f.disk.closed = append(*f.disk.closed, f.Name())
+	return errors.Join(f.File.Close(), f.disk.closing[f.Name()])
+}
+
+// newDisk returns a diskFs with the file "old" that holds "x".
+func newDisk(t *testing.T) diskFs {
+	t.Helper()
+	disk := diskFs{Fs: afero.NewMemMapFs(), closed: new([]string)}
+	if err := afero.WriteFile(disk, "old", []byte("x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	*disk.closed = nil
+	return disk
+}
+
+// text returns the text of a file.
+func text(t *testing.T, disk afero.Fs, name command.TeeFile) string {
+	t.Helper()
+	got, err := afero.ReadFile(disk, string(name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(got)
+}
+
+func TestTee(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		want    string
+		file    command.TeeFile
+		options []command.Option
+		isEmpty bool
+	}{
+		{name: "T3 a new file", file: "new", want: "a\nb\n"},
+		{name: "T2 an old file", file: "old", want: "a\nb\n"},
+		{name: "T2 append", file: "old", options: []command.Option{command.TeeAppend}, want: "x\na\nb\n"},
+		{name: "T2 append to a new file", file: "new", options: []command.Option{command.TeeAppend}, want: "a\nb\n"},
+		{name: "T2 truncate", file: "old", options: []command.Option{command.TeeAppend, command.TeeTruncate}, want: "a\nb\n"},
+		{name: "T2 a new file without input", file: "new", isEmpty: true},
+		{name: "T2 an old file without input", file: "old", isEmpty: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			disk := newDisk(t)
+			in, want := input(), []string{"a", "b"}
+			if tt.isEmpty {
+				in, want = gloo.StreamOf[[]byte](), nil
+			}
+			got, errs := run(t, command.Tee(append(tt.options, command.TeeFs{Fs: disk}, tt.file)...), in)
+			if !slices.Equal(got, want) || errs != nil {
+				t.Errorf("T1: got %q, %v, want %q", got, errs, want)
+			}
+			if got := text(t, disk, tt.file); got != tt.want {
+				t.Errorf("got the file %q, want %q", got, tt.want)
+			}
+			if want := []string{string(tt.file)}; !slices.Equal(*disk.closed, want) {
+				t.Errorf("T5: got the closed files %q, want %q", *disk.closed, want)
+			}
+		})
 	}
 }
 
-// TestTee_WritesFileAndPassesThrough proves the dual contract: every line both
-// reaches the output stream AND lands in the named file, newline-terminated.
-func TestTee_WritesFileAndPassesThrough(t *testing.T) {
-	fs := afero.NewMemMapFs()
-	cmd := command.Tee(gloo.File("out.txt"), command.TeeFs{Fs: fs})
-
-	lines, err := testable.TestLines(cmd, "alpha\nbravo\n")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !slices.Equal(lines, []string{"alpha", "bravo"}) {
-		t.Errorf("passthrough: got %q, want [alpha bravo]", lines)
-	}
-	if got := readFile(t, fs, "out.txt"); !bytes.Equal(got, []byte("alpha\nbravo\n")) {
-		t.Errorf("file: got %q, want %q", got, "alpha\nbravo\n")
-	}
-}
-
-// TestTee_MultipleFiles proves every named file receives the full stream.
-func TestTee_MultipleFiles(t *testing.T) {
-	fs := afero.NewMemMapFs()
-	cmd := command.Tee(gloo.File("a.txt"), gloo.File("b.txt"), command.TeeFs{Fs: fs})
-
-	if _, err := testable.TestLines(cmd, "x\ny\n"); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	for _, name := range []string{"a.txt", "b.txt"} {
-		if got := readFile(t, fs, name); !bytes.Equal(got, []byte("x\ny\n")) {
-			t.Errorf("%s: got %q, want %q", name, got, "x\ny\n")
+func TestTee_EachDestination(t *testing.T) {
+	disk := newDisk(t)
+	var first, second strings.Builder
+	cmd := command.Tee(
+		command.TeeFile(
+			"f",
+		),
+		command.TeeFile("g"),
+		command.TeeTo(&first),
+		command.TeeTo(&second),
+		command.TeeFs{Fs: disk},
+	)
+	for i := range 2 { // a command can run again
+		run(t, cmd, input())
+		want := "a\nb\n"
+		if f, g := text(t, disk, "f"), text(t, disk, "g"); f != want || g != want {
+			t.Errorf("got the files %q and %q, want %q", f, g, want)
+		}
+		want = strings.Repeat(want, i+1)
+		if first.String() != want || second.String() != want {
+			t.Errorf("got the writers %q and %q, want %q", first.String(), second.String(), want)
 		}
 	}
 }
 
-// TestTee_Truncate proves the default overwrites pre-existing file content.
-func TestTee_Truncate(t *testing.T) {
-	fs := afero.NewMemMapFs()
-	if err := afero.WriteFile(fs, "out.txt", []byte("stale-data\n"), 0o644); err != nil {
-		t.Fatalf("seed: %v", err)
+func TestTee_OptionsDoNotShare(t *testing.T) {
+	disk := newDisk(t)
+	var a, b, c strings.Builder
+	base := gloo.Configure(
+		command.Settings{}, command.TeeFs{Fs: disk},
+		command.TeeTo(&a), command.TeeTo(&a), command.TeeTo(&a),
+		command.TeeFile("a"), command.TeeFile("a"), command.TeeFile("a"),
+	)
+	left := command.TeeFile("b").Configure(command.TeeTo(&b).Configure(base))
+	command.TeeFile("c").Configure(command.TeeTo(&c).Configure(base))
+	run(t, command.Tee(fixed(left)), input())
+	if b.String() != "a\nb\n" || c.Len() != 0 {
+		t.Errorf("got the writers %q and %q, want text only in the first", b.String(), c.String())
 	}
-	cmd := command.Tee(gloo.File("out.txt"), command.TeeFs{Fs: fs})
-
-	if _, err := testable.TestLines(cmd, "fresh\n"); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if got := readFile(t, fs, "out.txt"); !bytes.Equal(got, []byte("fresh\n")) {
-		t.Errorf("truncate: got %q, want %q", got, "fresh\n")
-	}
-}
-
-// TestTee_Append proves -a preserves pre-existing content and appends.
-func TestTee_Append(t *testing.T) {
-	fs := afero.NewMemMapFs()
-	if err := afero.WriteFile(fs, "out.txt", []byte("first\n"), 0o644); err != nil {
-		t.Fatalf("seed: %v", err)
-	}
-	cmd := command.Tee(gloo.File("out.txt"), command.TeeFs{Fs: fs}, command.TeeAppend)
-
-	if _, err := testable.TestLines(cmd, "second\n"); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if got := readFile(t, fs, "out.txt"); !bytes.Equal(got, []byte("first\nsecond\n")) {
-		t.Errorf("append: got %q, want %q", got, "first\nsecond\n")
+	if isThere, err := afero.Exists(disk, "c"); isThere || err != nil || text(t, disk, "b") != "a\nb\n" {
+		t.Errorf("got the file c: %v, %v, want only the file b", isThere, err)
 	}
 }
 
-// TestTee_Writer proves an io.Writer destination receives the stream alongside
-// the passthrough.
-func TestTee_Writer(t *testing.T) {
-	var buf bytes.Buffer
-	lines, err := testable.TestLines(command.Tee(&buf), "alpha\nbravo\n")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+func TestTee_OperatingSystem(t *testing.T) {
+	path := command.TeeFile(filepath.Join(t.TempDir(), "f"))
+	if _, errs := run(t, command.Tee(path), input()); errs != nil {
+		t.Fatal(errs)
 	}
-	if !slices.Equal(lines, []string{"alpha", "bravo"}) {
-		t.Errorf("passthrough: got %q", lines)
-	}
-	if buf.String() != "alpha\nbravo\n" {
-		t.Errorf("writer: got %q, want %q", buf.String(), "alpha\nbravo\n")
+	if got := text(t, afero.NewOsFs(), path); got != "a\nb\n" {
+		t.Errorf("got the file %q, want each line", got)
 	}
 }
 
-// TestTee_EmptyInput proves an empty stream produces no output and no file
-// writes (the lazy open never fires).
-func TestTee_EmptyInput(t *testing.T) {
-	fs := afero.NewMemMapFs()
-	lines, err := testable.TestLines(command.Tee(gloo.File("out.txt"), command.TeeFs{Fs: fs}), "")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(lines) != 0 {
-		t.Errorf("got %d lines, want 0", len(lines))
-	}
-	if exists, _ := afero.Exists(fs, "out.txt"); exists {
-		t.Errorf("empty input must not create the file")
+// fixed is an option that replaces the settings.
+type fixed command.Settings
+
+func (f fixed) Configure(command.Settings) command.Settings { return command.Settings(f) }
+
+func TestTee_Errors(t *testing.T) {
+	cause := errors.New("cause")
+	failing := map[string]error{"bad": cause}
+	for _, tt := range []struct {
+		want   error
+		name   string
+		disk   diskFs
+		closed []string
+	}{
+		{name: "open", disk: diskFs{open: failing}, want: command.ErrOpenFile, closed: []string{"f"}},
+		{name: "write", disk: diskFs{write: failing}, want: command.ErrWrite, closed: []string{"bad", "f"}},
+		{name: "close", disk: diskFs{closing: failing}, want: command.ErrWrite, closed: []string{"bad", "f"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			disk := tt.disk
+			disk.Fs, disk.closed = afero.NewMemMapFs(), new([]string)
+			got, errs := run(
+				t,
+				command.Tee(command.TeeFs{Fs: disk}, command.TeeFile("bad"), command.TeeFile("f")),
+				input(),
+			)
+			if !slices.Equal(got, []string{"a", "b"}) || text(t, disk, "f") != "a\nb\n" {
+				t.Errorf("T4: got %q and the file %q, want each line in both", got, text(t, disk, "f"))
+			}
+			if len(errs) != 1 || !errors.Is(errs[0], tt.want) || !errors.Is(errs[0], cause) {
+				t.Errorf("T4: got %v, want one %v with its cause", errs, tt.want)
+			}
+			if !slices.Equal(*disk.closed, tt.closed) {
+				t.Errorf("T5: got the closed files %q, want %q", *disk.closed, tt.closed)
+			}
+		})
 	}
 }
 
-// TestTee_ErrOpenFile proves an un-openable destination surfaces ErrOpenFile.
-func TestTee_ErrOpenFile(t *testing.T) {
-	fs := afero.NewReadOnlyFs(afero.NewMemMapFs())
-	cmd := command.Tee(gloo.File("nope.txt"), command.TeeFs{Fs: fs})
-
-	_, err := testable.TestLines(cmd, "data\n")
-	if !errors.Is(err, command.ErrOpenFile) {
-		t.Fatalf("got %v, want ErrOpenFile", err)
+func TestTee_InputError(t *testing.T) {
+	cause := errors.New("cause")
+	in := gloo.Generate(t.Context(), func(_ context.Context, send func([]byte) bool, sendErr func(error)) {
+		send([]byte("a"))
+		sendErr(cause)
+		send([]byte("b"))
+	})
+	var copied strings.Builder
+	got, errs := run(t, command.Tee(command.TeeTo(&copied)), in)
+	if !slices.Equal(got, []string{"a", "b"}) || !slices.Equal(errs, []error{cause}) || copied.String() != "a\nb\n" {
+		t.Errorf("got %q, %v and the copy %q, want both lines and the error", got, errs, copied.String())
 	}
 }
 
-// rejectFs opens every file except one named path, which fails. It lets a test
-// open the first destination successfully and fail the second, exercising the
-// partial-open unwind that closes the already-opened handle.
-type rejectFs struct {
+func TestTee_StopsWithItsConsumer(t *testing.T) {
+	many := gloo.StreamOf(slices.Repeat([][]byte{[]byte("a")}, 1000)...)
+	done := make(chan struct{})
+	signal := closeSignal{Fs: afero.NewMemMapFs(), done: done}
+	cmd := gloo.Pipe(command.Tee(command.TeeFs{Fs: signal}, command.TeeFile("f")), patterns.Take[[]byte](1))
+	if got, errs := run(t, cmd, many); !slices.Equal(got, []string{"a"}) || errs != nil {
+		t.Errorf("got %q, %v, want one line", got, errs)
+	}
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Error("T5: the file is still open")
+	}
+	if copied := len(text(t, signal.Fs, "f")); copied >= 2000 {
+		t.Errorf("got %d bytes in the file, want less than the input", copied)
+	}
+}
+
+// closeSignal is a filesystem that closes done when its file is closed.
+type closeSignal struct {
 	afero.Fs
-	reject string
+	done chan struct{}
 }
 
-func (r rejectFs) OpenFile(name string, flag int, perm os.FileMode) (afero.File, error) {
-	if name == r.reject {
-		return nil, errBoom
-	}
-	return r.Fs.OpenFile(name, flag, perm)
+type signalFile struct {
+	afero.File
+	done chan struct{}
 }
 
-// TestTee_PartialOpenUnwind proves that when a later destination fails to open,
-// the error surfaces AND the earlier opened file is closed (unwind path).
-func TestTee_PartialOpenUnwind(t *testing.T) {
-	fs := rejectFs{Fs: afero.NewMemMapFs(), reject: "bad.txt"}
-	cmd := command.Tee(gloo.File("good.txt"), gloo.File("bad.txt"), command.TeeFs{Fs: fs})
-
-	_, err := testable.TestLines(cmd, "data\n")
-	if !errors.Is(err, command.ErrOpenFile) {
-		t.Fatalf("got %v, want ErrOpenFile", err)
-	}
-	if !errors.Is(err, errBoom) {
-		t.Fatalf("got %v, want the wrapped open cause errBoom", err)
-	}
+func (c closeSignal) OpenFile(name string, flag int, mode fs.FileMode) (afero.File, error) {
+	file, err := c.Fs.OpenFile(name, flag, mode)
+	return signalFile{File: file, done: c.done}, err
 }
 
-// failWriter is an io.Writer that always fails, used to drive the write-error
-// path. It is also an io.Closer so the unwind path treats it as one.
-type failWriter struct{}
-
-func (failWriter) Write([]byte) (int, error) { return 0, errBoom }
-func (failWriter) Close() error              { return nil }
-
-const errBoom errs.Const = "boom"
-
-// TestTee_WriteError proves a destination write failure surfaces ErrWrite and
-// still matches the underlying cause under errors.Is.
-func TestTee_WriteError(t *testing.T) {
-	_, err := testable.TestLines(command.Tee(failWriter{}), "data\n")
-	if !errors.Is(err, command.ErrWrite) {
-		t.Fatalf("got %v, want ErrWrite", err)
-	}
-	if !errors.Is(err, errBoom) {
-		t.Fatalf("got %v, want the wrapped write cause errBoom", err)
-	}
+func (f signalFile) Close() error {
+	defer close(f.done)
+	return f.File.Close()
 }

@@ -2,42 +2,27 @@ package tee_test
 
 import (
 	"fmt"
-	"strings"
+	"os"
 
 	gloo "github.com/gloo-foo/framework"
-	"github.com/gloo-foo/framework/patterns"
 	"github.com/spf13/afero"
 
 	command "github.com/gloo-foo/cmd-tee"
 )
 
-// ExampleTee_basic shows tee passing input straight through to stdout.
-func ExampleTee_basic() {
-	// echo "Hello World" | tee
-	if err := patterns.Run(
-		command.Tee(strings.NewReader("Hello World")),
-	); err != nil {
-		panic(err)
-	}
-	// Output:
-	// Hello World
-}
-
-// ExampleTee_file shows tee writing each line to a named file while also
-// passing it through to stdout. The file lives on an in-memory filesystem.
+// ExampleTee_file shows tee writing each line to a file and to its output.
 func ExampleTee_file() {
-	fs := afero.NewMemMapFs()
 	// printf 'one\ntwo\n' | tee out.txt
-	if err := patterns.Run(
-		command.Tee(
-			strings.NewReader("one\ntwo"),
-			gloo.File("out.txt"),
-			command.TeeFs{Fs: fs},
-		),
-	); err != nil {
+	fs := afero.NewMemMapFs()
+	lines := gloo.SliceSource([][]byte{[]byte("one"), []byte("two")})
+	tee := command.Tee(command.TeeFile("out.txt"), command.TeeFs{Fs: fs})
+	if _, err := gloo.Run(lines, gloo.ByteWriteTo(os.Stdout), tee); err != nil {
 		panic(err)
 	}
-	data, _ := afero.ReadFile(fs, "out.txt")
+	data, err := afero.ReadFile(fs, "out.txt")
+	if err != nil {
+		panic(err)
+	}
 	fmt.Printf("file: %q\n", data)
 	// Output:
 	// one
